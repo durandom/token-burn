@@ -386,11 +386,18 @@ id = "antigravity-default"
 [[accounts]]
 provider = "xai"
 id = "xai-default"
+# enabled = false
 
 [[accounts]]
 provider = "zai"
 id = "zai-default"
+# enabled = false
 ```
+
+To disable a provider account without deleting its configuration, either remove
+its `[[accounts]]` block or add `enabled = false` to it (an entry with
+`enabled = false` and no `id` disables all accounts for that provider, including
+in OpenObserve read mode while historical metrics age out of `lookback`).
 
 ## Configured credit expiry
 

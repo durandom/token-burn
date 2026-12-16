@@ -11,14 +11,15 @@ import (
 )
 
 type Account struct {
-	Provider          string
-	ID                string
-	Alias             string
-	ProviderAccountID string
-	AuthFile          string
-	ResetDetailsAfter *time.Time
-	ClaudeCLIVersion  string
-	CredentialsFile   string
+	Provider              string
+	ID                    string
+	Alias                 string
+	ProviderAccountID     string
+	AuthFile              string
+	ResetDetailsAfter     *time.Time
+	ClaudeCLIVersion      string
+	AntigravityCLIVersion string
+	CredentialsFile       string
 }
 
 type Snapshot struct {

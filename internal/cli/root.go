@@ -569,13 +569,16 @@ type statusOutput struct {
 func latestStatusSnapshot(ctx context.Context, cfg config.Config, now time.Time) (otelread.Snapshot, error) {
 	if cfg.OTel.Read.Mode == "openobserve" {
 		remote, err := otelread.NewClient(cfg.OTel.Read).Fetch(ctx, now)
-		return remote, err
+		return filterDisabledSnapshot(cfg, remote), err
 	}
 	db, localErr := store.Open(ctx, cfg.DatabasePath)
 	var samples []store.Sample
 	if localErr == nil {
 		defer db.Close()
 		for _, acct := range cfg.Accounts {
+			if !acct.IsEnabled() {
+				continue
+			}
 			latest, err := db.LatestSamples(ctx, acct.Provider, acct.ID)
 			if err != nil {
 				localErr = err
@@ -615,7 +618,51 @@ func latestStatusSnapshot(ctx context.Context, cfg config.Config, now time.Time)
 	if remoteErr != nil && localErr != nil {
 		return otelread.Snapshot{}, fmt.Errorf("local status: %v; OpenObserve fallback: %w", localErr, remoteErr)
 	}
-	return remote, remoteErr
+	return filterDisabledSnapshot(cfg, remote), remoteErr
+}
+
+func filterDisabledSnapshot(cfg config.Config, snap otelread.Snapshot) otelread.Snapshot {
+	if len(cfg.DisabledAccounts) == 0 {
+		hasInlineDisabled := false
+		for _, a := range cfg.Accounts {
+			if !a.IsEnabled() {
+				hasInlineDisabled = true
+				break
+			}
+		}
+		if !hasInlineDisabled {
+			return snap
+		}
+	}
+	out := otelread.Snapshot{
+		Resets:  map[otelread.Account]*forecast.ResetCapacity{},
+		Credits: map[otelread.Account]*usageprovider.OverageCredits{},
+	}
+	for _, sample := range snap.Samples {
+		if cfg.IsAccountDisabled(sample.Provider, sample.AccountID) {
+			continue
+		}
+		out.Samples = append(out.Samples, sample)
+	}
+	for _, f := range snap.Forecasts {
+		if cfg.IsAccountDisabled(f.Provider, f.Account) {
+			continue
+		}
+		out.Forecasts = append(out.Forecasts, f)
+	}
+	for acct, c := range snap.Credits {
+		if cfg.IsAccountDisabled(acct.Provider, acct.ID) {
+			continue
+		}
+		out.Credits[acct] = c
+	}
+	for acct, r := range snap.Resets {
+		if cfg.IsAccountDisabled(acct.Provider, acct.ID) {
+			continue
+		}
+		out.Resets[acct] = r
+	}
+	return out
 }
 
 func newHistoryCommand(configPath *string) *cobra.Command {
@@ -724,6 +771,8 @@ func newForecastCommand(configPath *string) *cobra.Command {
 }
 
 func historySamples(ctx context.Context, cfg config.Config, filter store.HistoryFilter, now time.Time) ([]store.Sample, error) {
+	var samples []store.Sample
+	var err error
 	if cfg.OTel.Read.Mode == "openobserve" {
 		start := now.Add(-cfg.OTel.Read.Lookback)
 		if filter.Since != nil {
@@ -733,14 +782,27 @@ func historySamples(ctx context.Context, cfg config.Config, filter store.History
 		if filter.Until != nil {
 			end = *filter.Until
 		}
-		return otelread.NewClient(cfg.OTel.Read).FetchHistory(ctx, start, end, filter)
+		samples, err = otelread.NewClient(cfg.OTel.Read).FetchHistory(ctx, start, end, filter)
+	} else {
+		var db *store.Store
+		db, err = store.Open(ctx, cfg.DatabasePath)
+		if err != nil {
+			return nil, err
+		}
+		defer db.Close()
+		samples, err = db.History(ctx, filter)
 	}
-	db, err := store.Open(ctx, cfg.DatabasePath)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
-	return db.History(ctx, filter)
+	filtered := make([]store.Sample, 0, len(samples))
+	for _, sample := range samples {
+		if cfg.IsAccountDisabled(sample.Provider, sample.AccountID) {
+			continue
+		}
+		filtered = append(filtered, sample)
+	}
+	return filtered, nil
 }
 
 func snapshotsFromSamples(remote otelread.Snapshot) []usageprovider.Snapshot {
@@ -817,6 +879,9 @@ func runOnce(ctx context.Context, cfg config.Config, diag io.Writer) onceResult 
 		fmt.Fprintf(diag, "verbose: http_timeout=%s accounts=%d\n", cfg.HTTPTimeout, len(cfg.Accounts))
 	}
 	for _, acct := range cfg.Accounts {
+		if !acct.IsEnabled() {
+			continue
+		}
 		client, ok := providerFor(acct.Provider)
 		if !ok {
 			if diag != nil {
@@ -834,13 +899,14 @@ func runOnce(ctx context.Context, cfg config.Config, diag io.Writer) onceResult 
 		}
 		started := time.Now()
 		snap, err := client.Fetch(ctx, usageprovider.Account{
-			Provider:          acct.Provider,
-			ID:                acct.ID,
-			ProviderAccountID: acct.ProviderAccountID,
-			AuthFile:          acct.AuthFile,
-			ClaudeCLIVersion:  acct.ClaudeCLIVersion,
-			ResetDetailsAfter: acct.ResetDetailsAfter,
-			CredentialsFile:   acct.CredentialsFile,
+			Provider:              acct.Provider,
+			ID:                    acct.ID,
+			ProviderAccountID:     acct.ProviderAccountID,
+			AuthFile:              acct.AuthFile,
+			ClaudeCLIVersion:      acct.ClaudeCLIVersion,
+			AntigravityCLIVersion: acct.AntigravityCLIVersion,
+			ResetDetailsAfter:     acct.ResetDetailsAfter,
+			CredentialsFile:       acct.CredentialsFile,
 		})
 		elapsed := time.Since(started)
 		if diag != nil {

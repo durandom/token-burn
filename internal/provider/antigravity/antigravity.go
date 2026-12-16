@@ -22,6 +22,7 @@ const (
 	sourceQuotaSummary    = "google_cloud_code_retrieve_user_quota_summary"
 	sourceAvailableModels = "google_cloud_code_fetch_available_models"
 	defaultOAuthURL       = "https://oauth2.googleapis.com/token"
+	defaultCLIVersion     = "1.5.32"
 )
 
 var defaultBaseURLs = []string{
@@ -30,18 +31,19 @@ var defaultBaseURLs = []string{
 }
 
 type Provider struct {
-	HTTPClient     *http.Client
-	BaseURLs       []string
-	Now            func() time.Time
-	HomeDir        func() (string, error)
-	StateDBPaths   []string
-	KeychainSecret func() (string, error)
-	TokenCachePath string
-	CLITokenPath   string
-	OAuthURL       string
-	OAuthClientID  string
-	OAuthSecret    string
-	Env            func(string) string
+	AntigravityCLIVersion string
+	HTTPClient            *http.Client
+	BaseURLs              []string
+	Now                   func() time.Time
+	HomeDir               func() (string, error)
+	StateDBPaths          []string
+	KeychainSecret        func() (string, error)
+	TokenCachePath        string
+	CLITokenPath          string
+	OAuthURL              string
+	OAuthClientID         string
+	OAuthSecret           string
+	Env                   func(string) string
 }
 
 func New() *Provider {
@@ -188,12 +190,13 @@ func (p *Provider) refreshToken(ctx context.Context, refreshToken string, observ
 // instead of showing them. It stays as a fallback for accounts/builds where
 // the quota-summary endpoint isn't available.
 func (p *Provider) fetchSnapshot(ctx context.Context, token string, acct usageprovider.Account, observedAt time.Time, tokenSource string) (usageprovider.Snapshot, error) {
-	info, err := p.loadCodeAssist(ctx, token)
+	userAgent := p.userAgent(acct)
+	info, err := p.loadCodeAssist(ctx, token, userAgent)
 	if isAuthOrRateLimit(err) {
 		return usageprovider.Snapshot{}, err
 	}
 	if err == nil && strings.TrimSpace(projectID(info)) != "" {
-		summary, sErr := p.retrieveUserQuotaSummary(ctx, token, projectID(info))
+		summary, sErr := p.retrieveUserQuotaSummary(ctx, token, projectID(info), userAgent)
 		if isAuthOrRateLimit(sErr) {
 			return usageprovider.Snapshot{}, sErr
 		}
@@ -202,7 +205,7 @@ func (p *Provider) fetchSnapshot(ctx context.Context, token string, acct usagepr
 		}
 	}
 
-	payload, err := p.fetchAvailableModels(ctx, token)
+	payload, err := p.fetchAvailableModels(ctx, token, userAgent)
 	if err != nil {
 		return usageprovider.Snapshot{}, err
 	}
@@ -226,32 +229,37 @@ func planName(info codeAssistInfo) string {
 	return firstNonEmpty(info.PaidTier.Name, info.PaidTier.ID, info.CurrentTier.ID)
 }
 
-func (p *Provider) loadCodeAssist(ctx context.Context, token string) (codeAssistInfo, error) {
+func (p *Provider) userAgent(acct usageprovider.Account) string {
+	version := firstNonEmpty(acct.AntigravityCLIVersion, p.AntigravityCLIVersion, defaultCLIVersion)
+	return "antigravity/cli/" + version
+}
+
+func (p *Provider) loadCodeAssist(ctx context.Context, token, userAgent string) (codeAssistInfo, error) {
 	body := []byte(`{"metadata":{"ideType":"ANTIGRAVITY"}}`)
 	var info codeAssistInfo
-	err := p.callCloudCode(ctx, token, "loadCodeAssist", body, &info)
+	err := p.callCloudCode(ctx, token, userAgent, "loadCodeAssist", body, &info)
 	return info, err
 }
 
-func (p *Provider) retrieveUserQuotaSummary(ctx context.Context, token, projectID string) (quotaSummaryResponse, error) {
+func (p *Provider) retrieveUserQuotaSummary(ctx context.Context, token, projectID, userAgent string) (quotaSummaryResponse, error) {
 	body, err := json.Marshal(map[string]string{"project": projectID})
 	if err != nil {
 		return quotaSummaryResponse{}, fmt.Errorf("antigravity marshal retrieveUserQuotaSummary request: %w", err)
 	}
 	var summary quotaSummaryResponse
-	err = p.callCloudCode(ctx, token, "retrieveUserQuotaSummary", body, &summary)
+	err = p.callCloudCode(ctx, token, userAgent, "retrieveUserQuotaSummary", body, &summary)
 	return summary, err
 }
 
-func (p *Provider) fetchAvailableModels(ctx context.Context, token string) (fetchModelsResponse, error) {
+func (p *Provider) fetchAvailableModels(ctx context.Context, token, userAgent string) (fetchModelsResponse, error) {
 	var payload fetchModelsResponse
-	err := p.callCloudCode(ctx, token, "fetchAvailableModels", []byte(`{}`), &payload)
+	err := p.callCloudCode(ctx, token, userAgent, "fetchAvailableModels", []byte(`{}`), &payload)
 	return payload, err
 }
 
 // callCloudCode POSTs to a v1internal Cloud Code method against each known
 // base URL in turn, decoding the first successful JSON response into out.
-func (p *Provider) callCloudCode(ctx context.Context, token, method string, body []byte, out any) error {
+func (p *Provider) callCloudCode(ctx context.Context, token, userAgent, method string, body []byte, out any) error {
 	for _, baseURL := range p.baseURLs() {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/v1internal:"+method, bytes.NewReader(body))
 		if err != nil {
@@ -260,7 +268,7 @@ func (p *Provider) callCloudCode(ctx context.Context, token, method string, body
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("User-Agent", "antigravity")
+		req.Header.Set("User-Agent", userAgent)
 
 		resp, err := p.httpClient().Do(req)
 		if err != nil {
@@ -373,8 +381,8 @@ func mapQuotaSummary(summary quotaSummaryResponse, info codeAssistInfo, acct usa
 	}
 
 	for _, group := range summary.Groups {
-		pool := quotaSummaryPool(group.DisplayName)
 		for _, bucket := range group.Buckets {
+			pool := quotaSummaryPool(group.DisplayName, bucket.BucketID)
 			name := pool
 			switch strings.ToLower(strings.TrimSpace(bucket.Window)) {
 			case "5h", "five-hour", "five_hour", "":
@@ -414,8 +422,8 @@ func quotaWindowSeconds(weekly bool) *int {
 	return &seconds
 }
 
-func quotaSummaryPool(displayName string) string {
-	if strings.Contains(strings.ToLower(displayName), "gemini") {
+func quotaSummaryPool(displayName, bucketID string) string {
+	if strings.Contains(strings.ToLower(displayName+" "+bucketID), "gemini") {
 		return "gemini"
 	}
 	return "claude_and_gpt"

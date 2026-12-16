@@ -423,3 +423,135 @@ func TestConsoleBalanceMetricHasCurrency(t *testing.T) {
 	EmitSnapshot(context.Background(), recorder, usageprovider.Snapshot{Provider: "claude-platform", AccountID: "console", Source: "claude_console_prepaid", CreditBalance: &usageprovider.CreditBalance{Balance: usageprovider.Money{AmountMinor: 21776, Currency: "USD", Exponent: 2}}}, time.Now())
 	assertGauge(t, recorder, MetricAPICreditBalance, 217.76, map[string]string{"provider": "claude-platform", "account_id": "console", "currency": "USD", "source": "claude_console_prepaid"})
 }
+
+func TestOTLPGaugeEvictionOnSnapshotChangeAndPollError(t *testing.T) {
+	requests := make(chan *collectormetricspb.ExportMetricsServiceRequest, 10)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var req collectormetricspb.ExportMetricsServiceRequest
+		if err := proto.Unmarshal(body, &req); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		requests <- &req
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	exporter, err := NewOTLP(ctx, Config{Endpoint: server.URL, ExportInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Shutdown(context.Background())
+
+	collect := func() map[string]*metricspb.Metric {
+		t.Helper()
+		if err := exporter.ForceFlush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		metrics := map[string]*metricspb.Metric{}
+		for len(requests) > 0 {
+			req := <-requests
+			for _, rm := range req.ResourceMetrics {
+				for _, sm := range rm.ScopeMetrics {
+					for _, m := range sm.Metrics {
+						metrics[m.Name] = m
+					}
+				}
+			}
+		}
+		return metrics
+	}
+
+	attrVal := func(pt *metricspb.NumberDataPoint, key string) string {
+		for _, kv := range pt.Attributes {
+			if kv.Key == key {
+				return kv.Value.GetStringValue()
+			}
+		}
+		return ""
+	}
+
+	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	reset := now.Add(4 * time.Hour)
+	rem := 90.0
+	winSec := 18000
+
+	// 1. Initial snapshot for antigravity (Pro, with ResetAt) + codex sibling.
+	EmitSnapshot(ctx, exporter, usageprovider.Snapshot{
+		Provider:  "antigravity",
+		AccountID: "antigravity-default",
+		PlanType:  "Google AI Pro",
+		Source:    "quota_summary",
+		Windows: []usageprovider.Window{{
+			Name:             "claude_and_gpt",
+			UsedPercent:      10,
+			RemainingPercent: &rem,
+			ResetAt:          &reset,
+			WindowSeconds:    &winSec,
+		}},
+	}, now)
+	EmitSnapshot(ctx, exporter, usageprovider.Snapshot{
+		Provider:  "codex",
+		AccountID: "codex-default",
+		PlanType:  "pro",
+		Source:    "wham",
+		Windows:   []usageprovider.Window{{Name: "primary", UsedPercent: 25}},
+	}, now)
+
+	// Idle export between polls must keep active gauges available.
+	_ = collect()
+	idle := collect()
+	if got := len(idle[MetricUsageUsedPercent].GetGauge().GetDataPoints()); got != 2 {
+		t.Fatalf("idle export data points = %d, want 2", got)
+	}
+	if got := len(idle[MetricUsageResetUnixSeconds].GetGauge().GetDataPoints()); got != 1 {
+		t.Fatalf("idle reset gauge points = %d, want 1", got)
+	}
+
+	// 2. Plan upgrade (Pro -> Ultra) and omitted ResetAt must evict old Pro series and reset gauge.
+	remFull := 100.0
+	EmitSnapshot(ctx, exporter, usageprovider.Snapshot{
+		Provider:  "antigravity",
+		AccountID: "antigravity-default",
+		PlanType:  "Google AI Ultra",
+		Source:    "quota_summary",
+		Windows: []usageprovider.Window{{
+			Name:             "claude_and_gpt",
+			UsedPercent:      0,
+			RemainingPercent: &remFull,
+			ResetAt:          nil,
+			WindowSeconds:    &winSec,
+		}},
+	}, now.Add(5*time.Minute))
+
+	updated := collect()
+	usedPoints := updated[MetricUsageUsedPercent].GetGauge().GetDataPoints()
+	if len(usedPoints) != 2 {
+		t.Fatalf("updated used_percent points = %d, want 2 (no ghost Pro series)", len(usedPoints))
+	}
+	for _, pt := range usedPoints {
+		if attrVal(pt, "provider") == "antigravity" && attrVal(pt, "plan_type") != "Google AI Ultra" {
+			t.Fatalf("stale plan_type %q remained after upgrade", attrVal(pt, "plan_type"))
+		}
+	}
+	if m := updated[MetricUsageResetUnixSeconds]; m != nil && len(m.GetGauge().GetDataPoints()) != 0 {
+		t.Fatalf("stale reset_unix_seconds points remained after ResetAt became nil: %v", m.GetGauge().GetDataPoints())
+	}
+
+	// 3. Poll error evicts antigravity gauges while preserving sibling codex gauges.
+	EmitPollError(ctx, exporter, "antigravity", "antigravity-default", "invalid_response")
+	afterErr := collect()
+	errPoints := afterErr[MetricUsageUsedPercent].GetGauge().GetDataPoints()
+	if len(errPoints) != 1 || attrVal(errPoints[0], "provider") != "codex" {
+		t.Fatalf("expected only codex gauge after antigravity poll error, got %v", errPoints)
+	}
+}

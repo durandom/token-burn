@@ -332,10 +332,16 @@ func tokenFromKeychainSecret(secret string) tokenCandidate {
 		if s, ok := parsed.(string); ok {
 			return tokenCandidate{AccessToken: strings.TrimSpace(s)}
 		}
-		return tokenCandidate{
+		cand := tokenCandidate{
 			AccessToken:  findTokenValue(parsed, isAccessTokenKey),
 			RefreshToken: findTokenValue(parsed, isRefreshTokenKey),
 		}
+		if rawExpiry := findTokenValue(parsed, isExpiryKey); rawExpiry != "" {
+			if expiry, err := time.Parse(time.RFC3339, rawExpiry); err == nil {
+				cand.ExpirySeconds = expiry.Unix()
+			}
+		}
+		return cand
 	}
 	return tokenCandidate{AccessToken: strings.TrimPrefix(text, "Bearer ")}
 }
@@ -377,6 +383,11 @@ func isAccessTokenKey(key string) bool {
 func isRefreshTokenKey(key string) bool {
 	normalized := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(key))
 	return normalized == "refreshtoken"
+}
+
+func isExpiryKey(key string) bool {
+	normalized := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(key))
+	return normalized == "expiry" || normalized == "expiresat"
 }
 
 func (p *Provider) keychainSecret() (string, error) {

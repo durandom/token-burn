@@ -114,7 +114,9 @@ func TestFetchPrefersQuotaSummaryOverLegacyModels(t *testing.T) {
 	now := time.Date(2026, 6, 19, 10, 0, 0, 0, time.UTC)
 
 	var fetchAvailableModelsCalled bool
+	var gotUserAgent string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUserAgent = r.Header.Get("User-Agent")
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1internal:loadCodeAssist":
@@ -124,6 +126,22 @@ func TestFetchPrefersQuotaSummaryOverLegacyModels(t *testing.T) {
 				"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"}
 			}`))
 		case "/v1internal:retrieveUserQuotaSummary":
+			if !strings.HasPrefix(r.Header.Get("User-Agent"), "antigravity/cli/") {
+				// Cloud Code omits Gemini 4 quota groups when the CLI surface/version
+				// User-Agent is missing.
+				_, _ = w.Write([]byte(`{
+					"groups": [
+						{
+							"displayName": "Claude and GPT models",
+							"buckets": [
+								{"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1},
+								{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1}
+							]
+						}
+					]
+				}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{
 				"groups": [
 					{
@@ -179,6 +197,9 @@ func TestFetchPrefersQuotaSummaryOverLegacyModels(t *testing.T) {
 	}
 	if fetchAvailableModelsCalled {
 		t.Fatal("fetchAvailableModels was called even though retrieveUserQuotaSummary succeeded")
+	}
+	if gotUserAgent != "antigravity/cli/1.5.32" {
+		t.Fatalf("User-Agent = %q, want antigravity/cli/1.5.32", gotUserAgent)
 	}
 	if snap.PlanType != "Google AI Pro" {
 		t.Fatalf("PlanType = %q, want Google AI Pro", snap.PlanType)
@@ -381,9 +402,41 @@ func TestAccessTokenFromKeychainSecret(t *testing.T) {
 }
 
 func TestTokenFromKeychainSecretExtractsRefreshToken(t *testing.T) {
-	token := tokenFromKeychainSecret(`{"credentials":{"access_token":"access","refresh_token":"refresh"}}`)
+	token := tokenFromKeychainSecret(`{"token":{"access_token":"access","refresh_token":"refresh","expiry":"2026-12-16T15:08:25.796172+01:00"}}`)
 	if token.AccessToken != "access" || token.RefreshToken != "refresh" {
 		t.Fatalf("token = %#v, want access and refresh", token)
+	}
+	wantExpiry := time.Date(2026, 12, 16, 14, 8, 25, 0, time.UTC).Unix()
+	if token.ExpirySeconds != wantExpiry {
+		t.Fatalf("ExpirySeconds = %d, want %d", token.ExpirySeconds, wantExpiry)
+	}
+}
+
+func TestFetchUsesAccountAntigravityCLIVersionOverride(t *testing.T) {
+	stateDB := writeStateDB(t, tokenEnvelope("agy-token", time.Date(2026, 6, 19, 12, 0, 0, 0, time.UTC)))
+	var gotUA string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"models":{}}`))
+	}))
+	defer server.Close()
+
+	_, err := (&Provider{
+		BaseURLs:       []string{server.URL},
+		StateDBPaths:   []string{stateDB},
+		KeychainSecret: func() (string, error) { return "", nil },
+		CLITokenPath:   filepath.Join(t.TempDir(), "missing-cli-token"),
+		Now:            func() time.Time { return time.Date(2026, 6, 19, 10, 0, 0, 0, time.UTC) },
+	}).Fetch(context.Background(), usageprovider.Account{
+		ID:                    "antigravity-default",
+		AntigravityCLIVersion: "2.0.1",
+	})
+	if err != nil {
+		t.Fatalf("Fetch() error = %v", err)
+	}
+	if gotUA != "antigravity/cli/2.0.1" {
+		t.Fatalf("User-Agent = %q, want antigravity/cli/2.0.1", gotUA)
 	}
 }
 

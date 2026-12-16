@@ -301,7 +301,11 @@ never opens or falls back to SQLite. It exposes the same reconstructed capacity
 and live credits. Existing detailed history fields remain present but empty or
 null: exported gauges cannot reconstruct grant IDs, individual credits, events,
 plan periods, errors, or detail polling metadata. The configured-credit overlay
-remains separate. These additions do not change synchronous gauge temporality.
+remains separate. These gauges stay active across periodic OTLP exports between polls (default
+cumulative gauge temporality), while per-account gauge series are replaced on
+each new snapshot and cleared when an account poll fails so changed `plan_type`
+labels, cleared optional fields, and failing or disabled accounts are not
+re-exported with fresh timestamps.
 
 ## Console monetary credits
 

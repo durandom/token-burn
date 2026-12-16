@@ -251,3 +251,67 @@ credentials_file = "~/.config/token-burn/claude-platform.session"
 		t.Fatalf("unexpected account: %+v", acct)
 	}
 }
+
+func TestLoadDisabledAccountsAndAntigravityCLIVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	data := []byte(`
+[[accounts]]
+provider = "antigravity"
+id = "antigravity-default"
+antigravity_cli_version = "1.6.0"
+
+[[accounts]]
+provider = "xai"
+id = "xai-default"
+enabled = false
+
+[[accounts]]
+provider = "zai"
+enabled = false
+`)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Accounts) != 1 || cfg.Accounts[0].Provider != "antigravity" || cfg.Accounts[0].AntigravityCLIVersion != "1.6.0" {
+		t.Fatalf("Accounts = %+v, want only enabled antigravity account", cfg.Accounts)
+	}
+	if len(cfg.DisabledAccounts) != 2 {
+		t.Fatalf("DisabledAccounts = %+v, want 2 disabled entries", cfg.DisabledAccounts)
+	}
+	if !cfg.IsAccountDisabled("xai", "xai-default") || !cfg.IsAccountDisabled("grok", "xai-default") {
+		t.Fatal("expected xai-default (and grok alias) to be disabled")
+	}
+	if cfg.IsAccountDisabled("xai", "other-xai") {
+		t.Fatal("other-xai should not be disabled when id was xai-default")
+	}
+	if !cfg.IsAccountDisabled("zai", "zai-default") || !cfg.IsAccountDisabled("zai", "any-other") {
+		t.Fatal("provider-level enabled=false (empty id) should disable all zai accounts")
+	}
+	if cfg.IsAccountDisabled("antigravity", "antigravity-default") {
+		t.Fatal("antigravity-default should be enabled")
+	}
+}
+
+func TestLoadAllAccountsDisabledDoesNotFallbackToDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	data := []byte(`
+[[accounts]]
+provider = "xai"
+id = "xai-default"
+enabled = false
+`)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Accounts) != 0 {
+		t.Fatalf("Accounts = %+v, want empty slice when all configured accounts are disabled", cfg.Accounts)
+	}
+}

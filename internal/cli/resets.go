@@ -161,6 +161,9 @@ func loadResetOutputs(ctx context.Context, cfg config.Config, name, account stri
 		return nil, err
 	}
 	for _, a := range cfg.Accounts {
+		if !a.IsEnabled() {
+			continue
+		}
 		if (name != "" && name != a.Provider) || (account != "" && account != a.ID) {
 			continue
 		}

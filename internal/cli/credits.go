@@ -24,7 +24,7 @@ func newAuthCommand(configPath *string) *cobra.Command {
 		var file, selected, organization string
 		found := false
 		for _, a := range cfg.Accounts {
-			if a.Provider != claudeplatform.ID || (account != "" && account != a.ID) {
+			if !a.IsEnabled() || a.Provider != claudeplatform.ID || (account != "" && account != a.ID) {
 				continue
 			}
 			if found {
@@ -73,7 +73,7 @@ func newCreditsCommand(configPath *string) *cobra.Command {
 		defer db.Close()
 		out := []store.CreditBalanceSnapshot{}
 		for _, a := range cfg.Accounts {
-			if (name != "" && a.Provider != name) || (account != "" && a.ID != account) {
+			if !a.IsEnabled() || (name != "" && a.Provider != name) || (account != "" && a.ID != account) {
 				continue
 			}
 			c, err := db.LatestCreditBalance(cmd.Context(), a.Provider, a.ID)

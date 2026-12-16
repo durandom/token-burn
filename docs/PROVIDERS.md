@@ -658,8 +658,14 @@ available — see Notes below for why it isn't trusted as the primary source.
 Authorization: Bearer <google_oauth_access_token>
 Content-Type: application/json
 Accept: application/json
-User-Agent: antigravity
+User-Agent: antigravity/cli/<version>
 ```
+
+Set `antigravity_cli_version = "1.5.32"` in an Antigravity `[[accounts]]` entry
+to override the default `1.5.32` CLI version in `User-Agent`. The CLI surface
+prefix (`antigravity/cli/<version>`) is required: bare `antigravity` or IDE
+version strings omit the Gemini 4 `Gemini Models` quota group from
+`retrieveUserQuotaSummary` and return only `Claude and GPT models`.
 
 ### Credential Sources
 
@@ -667,6 +673,8 @@ User-Agent: antigravity
   `~/Library/Application Support/Antigravity IDE/User/globalStorage/state.vscdb`
 - Antigravity app state database:
   `~/Library/Application Support/Antigravity/User/globalStorage/state.vscdb`
+- Antigravity CLI token file:
+  `~/.gemini/antigravity-cli/antigravity-oauth-token`
 - macOS Keychain item used by `agy`: service `gemini`, account `antigravity`
 
 `token-burn` does not start a Google OAuth login flow and does not write back to

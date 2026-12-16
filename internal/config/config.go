@@ -23,14 +23,15 @@ const (
 )
 
 type Config struct {
-	PollInterval time.Duration
-	HTTPTimeout  time.Duration
-	DatabasePath string
-	OTel         OTelConfig
-	TUI          TUIConfig
-	Service      ServiceConfig
-	CreditGrants map[string][]provider.ConfiguredCreditGrant
-	Accounts     []Account
+	PollInterval     time.Duration
+	HTTPTimeout      time.Duration
+	DatabasePath     string
+	OTel             OTelConfig
+	TUI              TUIConfig
+	Service          ServiceConfig
+	CreditGrants     map[string][]provider.ConfiguredCreditGrant
+	Accounts         []Account
+	DisabledAccounts []Account
 }
 
 type TUIConfig struct {
@@ -71,13 +72,60 @@ type OTelReadConfig struct {
 }
 
 type Account struct {
-	Provider          string     `toml:"provider"`
-	ID                string     `toml:"id"`
-	ProviderAccountID string     `toml:"provider_account_id"`
-	AuthFile          string     `toml:"auth_file"`
-	ClaudeCLIVersion  string     `toml:"claude_cli_version"`
-	ResetDetailsAfter *time.Time `toml:"-"`
-	CredentialsFile   string     `toml:"credentials_file"`
+	Provider              string     `toml:"provider"`
+	ID                    string     `toml:"id"`
+	Enabled               *bool      `toml:"enabled"`
+	ProviderAccountID     string     `toml:"provider_account_id"`
+	AuthFile              string     `toml:"auth_file"`
+	ClaudeCLIVersion      string     `toml:"claude_cli_version"`
+	AntigravityCLIVersion string     `toml:"antigravity_cli_version"`
+	ResetDetailsAfter     *time.Time `toml:"-"`
+	CredentialsFile       string     `toml:"credentials_file"`
+}
+
+func (a Account) IsEnabled() bool {
+	return a.Enabled == nil || *a.Enabled
+}
+
+// IsAccountDisabled reports whether an account was explicitly disabled in
+// config (enabled = false). A disabled entry with an empty ID disables every
+// account for that provider.
+func (c Config) IsAccountDisabled(providerName, accountID string) bool {
+	targetProvider := canonicalProviderName(providerName)
+	targetID := strings.TrimSpace(accountID)
+	check := func(list []Account) bool {
+		for _, acct := range list {
+			if acct.IsEnabled() {
+				continue
+			}
+			if canonicalProviderName(acct.Provider) != targetProvider {
+				continue
+			}
+			id := strings.TrimSpace(acct.ID)
+			if id == "" || id == targetID {
+				return true
+			}
+		}
+		return false
+	}
+	return check(c.DisabledAccounts) || check(c.Accounts)
+}
+
+func canonicalProviderName(name string) string {
+	switch p := strings.ToLower(strings.TrimSpace(name)); p {
+	case "claude_code":
+		return "claude"
+	case "github_copilot":
+		return "copilot"
+	case "agy":
+		return "antigravity"
+	case "grok":
+		return "xai"
+	case "zhipuai", "zai-cn":
+		return "zai-coding-cn"
+	default:
+		return p
+	}
 }
 
 type fileConfig struct {
@@ -237,8 +285,15 @@ func Load(path string) (Config, error) {
 			return Config{}, errors.New("otel.read.lookback must be positive")
 		}
 	}
-	if len(fc.Accounts) > 0 {
-		cfg.Accounts = fc.Accounts
+	if fc.Accounts != nil {
+		cfg.Accounts = make([]Account, 0, len(fc.Accounts))
+		for _, acct := range fc.Accounts {
+			if acct.IsEnabled() {
+				cfg.Accounts = append(cfg.Accounts, acct)
+			} else {
+				cfg.DisabledAccounts = append(cfg.DisabledAccounts, acct)
+			}
+		}
 	}
 	if fc.TUI.Theme != "" {
 		cfg.TUI.Theme = fc.TUI.Theme
@@ -403,9 +458,11 @@ id = "antigravity-default"
 [[accounts]]
 provider = "xai"
 id = "xai-default"
+# enabled = false
 
 [[accounts]]
 provider = "zai"
 id = "zai-default"
+# enabled = false
 `, DefaultDatabasePath())
 }

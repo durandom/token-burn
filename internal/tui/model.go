@@ -405,6 +405,9 @@ func (m Model) renderUsage(layout usageLayout) string {
 		forecasts[forecastKey(row.Provider, row.Account, row.Window)] = row
 	}
 	for _, acct := range m.cfg.Accounts {
+		if !acct.IsEnabled() {
+			continue
+		}
 		if acct.Provider == "claude-platform" {
 			key := accountKey(acct.Provider, acct.ID)
 			if _, ok := grouped[key]; !ok {
@@ -722,6 +725,9 @@ func localRefresh(ctx context.Context, cfg config.Config, now time.Time) refresh
 
 	var samples []store.Sample
 	for _, acct := range cfg.Accounts {
+		if !acct.IsEnabled() {
+			continue
+		}
 		credit, err := db.LatestCreditBalance(ctx, acct.Provider, acct.ID)
 		if err != nil {
 			errors = append(errors, err.Error())
@@ -792,12 +798,22 @@ func remoteRefresh(ctx context.Context, cfg config.Config, now time.Time) refres
 	if err != nil {
 		return refreshMsg{errors: []string{err.Error()}, lastPoll: now}
 	}
+	samples := make([]store.Sample, 0, len(snapshot.Samples))
+	for _, sample := range snapshot.Samples {
+		if cfg.IsAccountDisabled(sample.Provider, sample.AccountID) {
+			continue
+		}
+		samples = append(samples, sample)
+	}
 	forecasts := make([]forecastRow, 0, len(snapshot.Forecasts))
 	for _, row := range snapshot.Forecasts {
+		if cfg.IsAccountDisabled(row.Provider, row.Account) {
+			continue
+		}
 		forecasts = append(forecasts, forecastRow{Provider: row.Provider, Account: row.Account, Window: row.Window, Result: row.Result})
 	}
 	statuses := map[string]accountPollStatus{}
-	for _, sample := range snapshot.Samples {
+	for _, sample := range samples {
 		key := accountKey(sample.Provider, sample.AccountID)
 		status := statuses[key]
 		if sample.ObservedAt.After(status.latestSuccess) {
@@ -808,10 +824,13 @@ func remoteRefresh(ctx context.Context, cfg config.Config, now time.Time) refres
 	}
 	creditExpiry := map[string]*forecast.ConfiguredCreditCapacity{}
 	for _, a := range cfg.Accounts {
+		if !a.IsEnabled() {
+			continue
+		}
 		creditExpiry[accountKey(a.Provider, a.ID)] = forecast.CreditExpiry(cfg.CreditGrants[a.Provider], nil, now)
 	}
-	latest := latestSampleTime(snapshot.Samples)
-	return refreshMsg{creditExpiry: creditExpiry, samples: snapshot.Samples, forecasts: forecasts, statuses: statuses, lastPoll: latest, lastGood: latest, dataSource: "openobserve"}
+	latest := latestSampleTime(samples)
+	return refreshMsg{creditExpiry: creditExpiry, samples: samples, forecasts: forecasts, statuses: statuses, lastPoll: latest, lastGood: latest, dataSource: "openobserve"}
 }
 
 func latestPollStatus(ctx context.Context, db *store.Store, providerName, accountID string, now time.Time) (accountPollStatus, error) {
@@ -1322,7 +1341,7 @@ func max(a, b int) int {
 
 func (m Model) hasCapacity() bool {
 	for _, acct := range m.cfg.Accounts {
-		if acct.Provider == "claude-platform" {
+		if acct.IsEnabled() && acct.Provider == "claude-platform" {
 			return true
 		}
 	}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -52,11 +54,26 @@ type Recorder interface {
 	AddCounter(ctx context.Context, name string, value int64, attrs ...attribute.KeyValue)
 }
 
+type accountGaugeCleaner interface {
+	clearAccountGauges(providerName, accountID string)
+	clearForecastWindowGauges(providerName, accountID, window string)
+}
+
+type gaugePoint struct {
+	provider  string
+	accountID string
+	window    string
+	hasWindow bool
+	value     float64
+	attrs     []attribute.KeyValue
+}
+
 type Exporter struct {
 	provider *sdkmetric.MeterProvider
 	meter    metric.Meter
 	mu       sync.Mutex
-	gauges   map[string]metric.Float64Gauge
+	gauges   map[string]metric.Float64ObservableGauge
+	points   map[string]map[string]gaugePoint
 	counters map[string]metric.Int64Counter
 }
 
@@ -97,7 +114,8 @@ func NewOTLP(ctx context.Context, cfg Config) (*Exporter, error) {
 	return &Exporter{
 		provider: mp,
 		meter:    mp.Meter("github.com/durandom/token-burn"),
-		gauges:   map[string]metric.Float64Gauge{},
+		gauges:   map[string]metric.Float64ObservableGauge{},
+		points:   map[string]map[string]gaugePoint{},
 		counters: map[string]metric.Int64Counter{},
 	}, nil
 }
@@ -117,11 +135,85 @@ func (e *Exporter) ForceFlush(ctx context.Context) error {
 }
 
 func (e *Exporter) RecordGauge(ctx context.Context, name string, value float64, attrs ...attribute.KeyValue) {
-	gauge, err := e.float64Gauge(name)
-	if err != nil {
+	key, providerName, accountID, window, hasWindow, copied := parseGaugeAttrs(attrs)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.ensureObservableGaugeLocked(name); err != nil {
 		return
 	}
-	gauge.Record(ctx, value, metric.WithAttributes(attrs...))
+	if e.points[name] == nil {
+		e.points[name] = map[string]gaugePoint{}
+	}
+	e.points[name][key] = gaugePoint{
+		provider:  providerName,
+		accountID: accountID,
+		window:    window,
+		hasWindow: hasWindow,
+		value:     value,
+		attrs:     copied,
+	}
+}
+
+func (e *Exporter) clearAccountGauges(providerName, accountID string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, pts := range e.points {
+		for k, pt := range pts {
+			if pt.provider == providerName && pt.accountID == accountID {
+				delete(pts, k)
+			}
+		}
+	}
+}
+
+func (e *Exporter) clearForecastWindowGauges(providerName, accountID, window string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, name := range []string{
+		MetricForecastBurnRatePercentPerHr,
+		MetricForecastProjectedResetPercent,
+		MetricForecastEstimated90Unix,
+		MetricForecastEstimated100Unix,
+		MetricForecastConfidence,
+	} {
+		pts := e.points[name]
+		for k, pt := range pts {
+			if pt.provider == providerName && pt.accountID == accountID && pt.hasWindow && pt.window == window {
+				delete(pts, k)
+			}
+		}
+	}
+}
+
+func parseGaugeAttrs(attrs []attribute.KeyValue) (key, providerName, accountID, window string, hasWindow bool, copied []attribute.KeyValue) {
+	copied = make([]attribute.KeyValue, len(attrs))
+	copy(copied, attrs)
+	sorted := make([]attribute.KeyValue, len(attrs))
+	copy(sorted, attrs)
+	sort.Slice(sorted, func(i, j int) bool {
+		return string(sorted[i].Key) < string(sorted[j].Key)
+	})
+	var b strings.Builder
+	for i, kv := range sorted {
+		if i > 0 {
+			b.WriteByte(0)
+		}
+		k := string(kv.Key)
+		v := kv.Value.Emit()
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(v)
+		switch k {
+		case "provider":
+			providerName = kv.Value.AsString()
+		case "account_id":
+			accountID = kv.Value.AsString()
+		case "window":
+			window = kv.Value.AsString()
+			hasWindow = true
+		}
+	}
+	return b.String(), providerName, accountID, window, hasWindow, copied
 }
 
 func (e *Exporter) AddCounter(ctx context.Context, name string, value int64, attrs ...attribute.KeyValue) {
@@ -133,6 +225,9 @@ func (e *Exporter) AddCounter(ctx context.Context, name string, value int64, att
 }
 
 func EmitSnapshot(ctx context.Context, recorder Recorder, snap usageprovider.Snapshot, now time.Time, configured ...*forecast.ConfiguredCreditCapacity) {
+	if cleaner, ok := recorder.(accountGaugeCleaner); ok {
+		cleaner.clearAccountGauges(snap.Provider, snap.AccountID)
+	}
 	if c := snap.CreditBalance; c != nil {
 		recorder.RecordGauge(ctx, MetricAPICreditBalance, float64(c.Balance.AmountMinor)/math.Pow10(c.Balance.Exponent), attribute.String("provider", snap.Provider), attribute.String("account_id", snap.AccountID), attribute.String("currency", c.Balance.Currency), attribute.String("source", snap.Source))
 	}
@@ -200,6 +295,9 @@ func EmitSnapshot(ctx context.Context, recorder Recorder, snap usageprovider.Sna
 }
 
 func EmitPollError(ctx context.Context, recorder Recorder, providerName, accountID, code string) {
+	if cleaner, ok := recorder.(accountGaugeCleaner); ok {
+		cleaner.clearAccountGauges(providerName, accountID)
+	}
 	recorder.AddCounter(
 		ctx,
 		MetricPollErrorsTotal,
@@ -211,6 +309,9 @@ func EmitPollError(ctx context.Context, recorder Recorder, providerName, account
 }
 
 func EmitForecast(ctx context.Context, recorder Recorder, metric ForecastMetric) {
+	if cleaner, ok := recorder.(accountGaugeCleaner); ok {
+		cleaner.clearForecastWindowGauges(metric.Provider, metric.AccountID, metric.Window)
+	}
 	attrs := []attribute.KeyValue{
 		attribute.String("provider", metric.Provider),
 		attribute.String("account_id", metric.AccountID),
@@ -250,25 +351,41 @@ func valueOrUnknown(value string) string {
 	return value
 }
 
-func (e *Exporter) float64Gauge(name string) (metric.Float64Gauge, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if gauge, ok := e.gauges[name]; ok {
-		return gauge, nil
+func (e *Exporter) ensureObservableGaugeLocked(name string) error {
+	if _, ok := e.gauges[name]; ok {
+		return nil
 	}
-	var options []metric.Float64GaugeOption
+	var options []metric.Float64ObservableGaugeOption
 	switch name {
 	case MetricOverageCreditsBalance:
 		options = append(options, metric.WithUnit("{credit}"))
 	case MetricOverageCreditsHasCredits, MetricOverageCreditsUnlimited, MetricOverageLimitReached:
 		options = append(options, metric.WithUnit("1"))
 	}
-	gauge, err := e.meter.Float64Gauge(name, options...)
+	gauge, err := e.meter.Float64ObservableGauge(name, options...)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	if _, err := e.meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+		e.observeGauge(name, gauge, o)
+		return nil
+	}, gauge); err != nil {
+		return err
 	}
 	e.gauges[name] = gauge
-	return gauge, nil
+	return nil
+}
+
+func (e *Exporter) observeGauge(name string, gauge metric.Float64ObservableGauge, o metric.Observer) {
+	e.mu.Lock()
+	pts := make([]gaugePoint, 0, len(e.points[name]))
+	for _, pt := range e.points[name] {
+		pts = append(pts, pt)
+	}
+	e.mu.Unlock()
+	for _, pt := range pts {
+		o.ObserveFloat64(gauge, pt.value, metric.WithAttributes(pt.attrs...))
+	}
 }
 
 func (e *Exporter) int64Counter(name string) (metric.Int64Counter, error) {

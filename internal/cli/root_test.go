@@ -326,3 +326,65 @@ func TestOpenObserveCommandsIncludeFreshCredits(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenObserveReadFiltersExplicitlyDisabledAccounts(t *testing.T) {
+	now := time.Now().UTC()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var hits []map[string]any
+		if strings.Contains(string(body), `FROM \"token_burn_usage_used_percent\"`) {
+			hits = append(hits,
+				map[string]any{"_timestamp": now.UnixMicro(), "provider": "codex", "account_id": "codex-default", "window": "primary", "value": 20},
+				map[string]any{"_timestamp": now.UnixMicro(), "provider": "xai", "account_id": "xai-default", "window": "weekly", "value": 0},
+				map[string]any{"_timestamp": now.UnixMicro(), "provider": "zai", "account_id": "zai-default", "window": "5h", "value": 8},
+			)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"hits": hits})
+	}))
+	defer server.Close()
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	data := fmt.Sprintf(`
+database_path = %q
+[otel.read]
+mode = "openobserve"
+endpoint = %q
+organization = "default"
+lookback = "1h"
+
+[[accounts]]
+provider = "codex"
+id = "codex-default"
+
+[[accounts]]
+provider = "xai"
+id = "xai-default"
+enabled = false
+
+[[accounts]]
+provider = "zai"
+enabled = false
+`, filepath.Join(t.TempDir(), "missing", "db"), server.URL)
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, command := range []string{"status", "history"} {
+		t.Run(command, func(t *testing.T) {
+			cmd := NewRootCommand(BuildInfo{})
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetArgs([]string{"--config", path, command, "--json"})
+			if err := cmd.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			var rows []store.Sample
+			if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 || rows[0].Provider != "codex" {
+				t.Fatalf("rows = %+v, want only codex", rows)
+			}
+		})
+	}
+}

@@ -270,6 +270,9 @@ func PollOnce(ctx context.Context, db *store.Store, opts Options) (PollResult, e
 	var result PollResult
 	now := opts.now()
 	for _, acct := range opts.Config.Accounts {
+		if !acct.IsEnabled() {
+			continue
+		}
 		startedAt := opts.now()
 		if acct.Provider == claudeplatform.ID {
 			last, err := db.LatestPollAttempt(ctx, acct.Provider, acct.ID)
@@ -378,13 +381,14 @@ func fetchAccount(ctx context.Context, timeout time.Duration, client usageprovid
 	fetchCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	return client.Fetch(fetchCtx, usageprovider.Account{
-		Provider:          acct.Provider,
-		ID:                acct.ID,
-		ProviderAccountID: acct.ProviderAccountID,
-		AuthFile:          acct.AuthFile,
-		ClaudeCLIVersion:  acct.ClaudeCLIVersion,
-		ResetDetailsAfter: acct.ResetDetailsAfter,
-		CredentialsFile:   acct.CredentialsFile,
+		Provider:              acct.Provider,
+		ID:                    acct.ID,
+		ProviderAccountID:     acct.ProviderAccountID,
+		AuthFile:              acct.AuthFile,
+		ClaudeCLIVersion:      acct.ClaudeCLIVersion,
+		AntigravityCLIVersion: acct.AntigravityCLIVersion,
+		ResetDetailsAfter:     acct.ResetDetailsAfter,
+		CredentialsFile:       acct.CredentialsFile,
 	})
 }
 
