@@ -659,6 +659,7 @@ Authorization: Bearer <google_oauth_access_token>
 Content-Type: application/json
 Accept: application/json
 User-Agent: antigravity/cli/<version>
+X-Aicode-Account-Track: consumer   # sent for consumer / unified consumer logins
 ```
 
 Set `antigravity_cli_version = "1.5.32"` in an Antigravity `[[accounts]]` entry
@@ -675,7 +676,9 @@ version strings omit the Gemini 4 `Gemini Models` quota group from
   `~/Library/Application Support/Antigravity/User/globalStorage/state.vscdb`
 - Antigravity CLI token file:
   `~/.gemini/antigravity-cli/antigravity-oauth-token`
-- macOS Keychain item used by `agy`: service `gemini`, account `antigravity`
+- macOS Keychain items used by `agy`: service `gemini`, account
+  `antigravity-unified` (current unified login) and account `antigravity`
+  (legacy login)
 
 `token-burn` does not start a Google OAuth login flow and does not write back to
 Antigravity's state database or Keychain item. If the stored access token has
@@ -730,14 +733,24 @@ strings ~/.local/bin/agy | grep -oE '[0-9]{8,}-[a-z0-9]+\.apps\.googleuserconten
 strings ~/.local/bin/agy | grep -oE 'GOCSPX-[A-Za-z0-9_-]+'
 ```
 
-Two caveats: the binary usually contains more than one client ID — the
-one bound to the login is the `aud` claim of the `id_token` stored next
-to the refresh token — and Go binaries concatenate adjacent string
+Two caveats: the binary contains more than one client ID — unified logins
+(`account="antigravity-unified"`, `"unified": true`) use a different OAuth
+client ID than older legacy logins (`account="antigravity"`), matching the
+`aud` claim of the `id_token` — and Go binaries concatenate adjacent string
 constants, so the secret must be cut to its real length (35 `GOCSPX-…`
 characters in current builds) before use. A one-off
 `grant_type=refresh_token` round-trip against
 `https://oauth2.googleapis.com/token` confirms the pair; Google does not
-rotate the vendor refresh token on use.
+rotate the vendor refresh token on use. When transitioning between legacy and
+unified logins, `TOKEN_BURN_ANTIGRAVITY_UNIFIED_OAUTH_CLIENT_ID` and
+`TOKEN_BURN_ANTIGRAVITY_UNIFIED_OAUTH_CLIENT_SECRET` can also be set alongside
+`TOKEN_BURN_ANTIGRAVITY_OAUTH_CLIENT_ID` / `_SECRET`.
+
+Note on SSH sessions: `agy` disables macOS Keychain access whenever
+`SSH_CONNECTION` is set and falls back to file storage, and SSH background
+sessions typically cannot read a locked macOS login Keychain (`security` exit
+code 36). Run interactive `agy` logins in the local macOS session (where the
+LaunchAgent daemon also runs).
 
 Put the values in `config.toml`. The daemon and runtime commands read
 `[service.env]` at startup, before building providers. Existing process

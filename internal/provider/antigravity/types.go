@@ -5,6 +5,8 @@ type tokenCandidate struct {
 	RefreshToken  string
 	ExpirySeconds int64
 	Source        string
+	AuthMethod    string
+	Unified       bool
 }
 
 type fetchModelsResponse struct {
@@ -75,6 +77,8 @@ type modelQuota struct {
 type cachedToken struct {
 	AccessToken   string `json:"access_token"`
 	ExpirySeconds int64  `json:"expiry_seconds"`
+	AuthMethod    string `json:"auth_method,omitempty"`
+	Unified       bool   `json:"unified,omitempty"`
 }
 
 type refreshResponse struct {
@@ -89,4 +93,6 @@ type cliTokenFile struct {
 		RefreshToken string `json:"refresh_token"`
 		Expiry       string `json:"expiry"`
 	} `json:"token"`
+	AuthMethod string `json:"auth_method"`
+	Unified    bool   `json:"unified"`
 }

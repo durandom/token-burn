@@ -38,11 +38,14 @@ type Provider struct {
 	HomeDir               func() (string, error)
 	StateDBPaths          []string
 	KeychainSecret        func() (string, error)
+	KeychainAccountSecret func(account string) (string, error)
 	TokenCachePath        string
 	CLITokenPath          string
 	OAuthURL              string
 	OAuthClientID         string
 	OAuthSecret           string
+	UnifiedOAuthClientID  string
+	UnifiedOAuthSecret    string
 	Env                   func(string) string
 }
 
@@ -56,7 +59,7 @@ func (p *Provider) ID() string {
 
 func (p *Provider) Fetch(ctx context.Context, acct usageprovider.Account) (usageprovider.Snapshot, error) {
 	observedAt := p.now()
-	tokens, err := p.tokenCandidates()
+	tokens, err := p.tokenCandidates(observedAt)
 	if err != nil {
 		return usageprovider.Snapshot{}, err
 	}
@@ -64,7 +67,7 @@ func (p *Provider) Fetch(ctx context.Context, acct usageprovider.Account) (usage
 		return usageprovider.Snapshot{}, &usageprovider.Error{
 			Code:     usageprovider.ErrAuthMissing,
 			Provider: id,
-			Err:      errors.New("antigravity oauth token not found; start Antigravity or run agy models"),
+			Err:      errors.New("antigravity oauth token not found; start Antigravity or run agy login"),
 		}
 	}
 
@@ -72,7 +75,7 @@ func (p *Provider) Fetch(ctx context.Context, acct usageprovider.Account) (usage
 	var lastErr error
 	for _, token := range tokens {
 		if token.ExpirySeconds > 0 && token.ExpirySeconds <= observedAt.Unix() {
-			refreshed, err := p.refreshToken(ctx, token.RefreshToken, observedAt)
+			refreshed, err := p.refreshToken(ctx, token, observedAt)
 			if err != nil {
 				sawAuthExpired = true
 				lastErr = err
@@ -80,15 +83,15 @@ func (p *Provider) Fetch(ctx context.Context, acct usageprovider.Account) (usage
 			}
 			token = refreshed
 		}
-		snap, err := p.fetchSnapshot(ctx, token.AccessToken, acct, observedAt, token.Source)
+		snap, err := p.fetchSnapshot(ctx, token, acct, observedAt)
 		if err == nil {
 			return snap, nil
 		}
 		var perr *usageprovider.Error
 		if errors.As(err, &perr) && perr.Code == usageprovider.ErrAuthExpired {
-			refreshed, refreshErr := p.refreshToken(ctx, token.RefreshToken, observedAt)
+			refreshed, refreshErr := p.refreshToken(ctx, token, observedAt)
 			if refreshErr == nil {
-				retrySnap, retryErr := p.fetchSnapshot(ctx, refreshed.AccessToken, acct, observedAt, refreshed.Source)
+				retrySnap, retryErr := p.fetchSnapshot(ctx, refreshed, acct, observedAt)
 				if retryErr == nil {
 					return retrySnap, nil
 				}
@@ -114,8 +117,39 @@ func (p *Provider) Fetch(ctx context.Context, acct usageprovider.Account) (usage
 	return usageprovider.Snapshot{}, &usageprovider.Error{Code: usageprovider.ErrAuthMissing, Provider: id}
 }
 
-func (p *Provider) refreshToken(ctx context.Context, refreshToken string, observedAt time.Time) (tokenCandidate, error) {
-	refreshToken = strings.TrimSpace(refreshToken)
+type oauthClientPair struct {
+	id     string
+	secret string
+}
+
+func (p *Provider) oauthClients(unified bool) []oauthClientPair {
+	primary := oauthClientPair{
+		id:     firstNonEmpty(p.OAuthClientID, p.env("TOKEN_BURN_ANTIGRAVITY_OAUTH_CLIENT_ID")),
+		secret: firstNonEmpty(p.OAuthSecret, p.env("TOKEN_BURN_ANTIGRAVITY_OAUTH_CLIENT_SECRET")),
+	}
+	unifiedPair := oauthClientPair{
+		id:     firstNonEmpty(p.UnifiedOAuthClientID, p.env("TOKEN_BURN_ANTIGRAVITY_UNIFIED_OAUTH_CLIENT_ID")),
+		secret: firstNonEmpty(p.UnifiedOAuthSecret, p.env("TOKEN_BURN_ANTIGRAVITY_UNIFIED_OAUTH_CLIENT_SECRET")),
+	}
+	ordered := []oauthClientPair{primary, unifiedPair}
+	if unified {
+		ordered = []oauthClientPair{unifiedPair, primary}
+	}
+	var out []oauthClientPair
+	for _, pair := range ordered {
+		if pair.id == "" || pair.secret == "" {
+			continue
+		}
+		if len(out) > 0 && out[0].id == pair.id && out[0].secret == pair.secret {
+			continue
+		}
+		out = append(out, pair)
+	}
+	return out
+}
+
+func (p *Provider) refreshToken(ctx context.Context, candidate tokenCandidate, observedAt time.Time) (tokenCandidate, error) {
+	refreshToken := strings.TrimSpace(candidate.RefreshToken)
 	if refreshToken == "" {
 		return tokenCandidate{}, &usageprovider.Error{
 			Code:     usageprovider.ErrAuthExpired,
@@ -123,18 +157,34 @@ func (p *Provider) refreshToken(ctx context.Context, refreshToken string, observ
 			Err:      errors.New("antigravity access token expired and no refresh token is available"),
 		}
 	}
-	clientID := firstNonEmpty(p.OAuthClientID, p.env("TOKEN_BURN_ANTIGRAVITY_OAUTH_CLIENT_ID"))
-	clientSecret := firstNonEmpty(p.OAuthSecret, p.env("TOKEN_BURN_ANTIGRAVITY_OAUTH_CLIENT_SECRET"))
-	if clientID == "" || clientSecret == "" {
+	clients := p.oauthClients(candidate.Unified)
+	if len(clients) == 0 {
 		return tokenCandidate{}, &usageprovider.Error{
 			Code:     usageprovider.ErrAuthExpired,
 			Provider: id,
 			Err:      errors.New("antigravity access token expired and OAuth client credentials are not configured"),
 		}
 	}
+
+	var lastErr error
+	for _, client := range clients {
+		token, err := p.refreshTokenWithClient(ctx, refreshToken, client, candidate.AuthMethod, candidate.Unified, observedAt)
+		if err == nil {
+			return token, nil
+		}
+		lastErr = err
+		var perr *usageprovider.Error
+		if !errors.As(err, &perr) || perr.Code != usageprovider.ErrAuthExpired {
+			return tokenCandidate{}, err
+		}
+	}
+	return tokenCandidate{}, lastErr
+}
+
+func (p *Provider) refreshTokenWithClient(ctx context.Context, refreshToken string, client oauthClientPair, authMethod string, unified bool, observedAt time.Time) (tokenCandidate, error) {
 	form := url.Values{}
-	form.Set("client_id", clientID)
-	form.Set("client_secret", clientSecret)
+	form.Set("client_id", client.id)
+	form.Set("client_secret", client.secret)
 	form.Set("refresh_token", refreshToken)
 	form.Set("grant_type", "refresh_token")
 
@@ -173,6 +223,8 @@ func (p *Provider) refreshToken(ctx context.Context, refreshToken string, observ
 		RefreshToken:  refreshToken,
 		ExpirySeconds: expiryFromNow(observedAt, payload.ExpiresIn),
 		Source:        "oauth_refresh",
+		AuthMethod:    authMethod,
+		Unified:       unified,
 	}
 	if token.AccessToken == "" {
 		return tokenCandidate{}, &usageprovider.Error{Code: usageprovider.ErrInvalidResponse, Provider: id, Err: errors.New("oauth refresh response missing access token")}
@@ -189,31 +241,52 @@ func (p *Provider) refreshToken(ctx context.Context, refreshToken string, observ
 // rather than reporting them as exhausted, which silently hid blocked pools
 // instead of showing them. It stays as a fallback for accounts/builds where
 // the quota-summary endpoint isn't available.
-func (p *Provider) fetchSnapshot(ctx context.Context, token string, acct usageprovider.Account, observedAt time.Time, tokenSource string) (usageprovider.Snapshot, error) {
+func (p *Provider) fetchSnapshot(ctx context.Context, cand tokenCandidate, acct usageprovider.Account, observedAt time.Time) (usageprovider.Snapshot, error) {
 	userAgent := p.userAgent(acct)
-	info, err := p.loadCodeAssist(ctx, token, userAgent)
+	track := accountTrack(cand)
+	info, err := p.loadCodeAssist(ctx, cand.AccessToken, userAgent, track)
 	if isAuthOrRateLimit(err) {
 		return usageprovider.Snapshot{}, err
 	}
+	// Unified tokens from state.vscdb or an older cache entry may not carry
+	// explicit auth_method metadata; if loadCodeAssist returned no project
+	// without a track header, retry on the consumer track before falling back.
+	if err == nil && strings.TrimSpace(projectID(info)) == "" && track == "" {
+		track = "consumer"
+		info, err = p.loadCodeAssist(ctx, cand.AccessToken, userAgent, track)
+		if isAuthOrRateLimit(err) {
+			return usageprovider.Snapshot{}, err
+		}
+	}
 	if err == nil && strings.TrimSpace(projectID(info)) != "" {
-		summary, sErr := p.retrieveUserQuotaSummary(ctx, token, projectID(info), userAgent)
+		summary, sErr := p.retrieveUserQuotaSummary(ctx, cand.AccessToken, projectID(info), userAgent, track)
 		if isAuthOrRateLimit(sErr) {
 			return usageprovider.Snapshot{}, sErr
 		}
 		if sErr == nil && len(summary.Groups) > 0 {
-			return mapQuotaSummary(summary, info, acct, observedAt, tokenSource), nil
+			return mapQuotaSummary(summary, info, acct, observedAt, cand.Source), nil
 		}
 	}
 
-	payload, err := p.fetchAvailableModels(ctx, token, userAgent)
+	payload, err := p.fetchAvailableModels(ctx, cand.AccessToken, userAgent, track)
 	if err != nil {
 		return usageprovider.Snapshot{}, err
 	}
-	snap := mapFetchModels(payload, acct, observedAt, tokenSource)
+	snap := mapFetchModels(payload, acct, observedAt, cand.Source)
 	if plan := planName(info); plan != "" {
 		snap.PlanType = plan
 	}
 	return snap, nil
+}
+
+func accountTrack(cand tokenCandidate) string {
+	if strings.EqualFold(strings.TrimSpace(cand.AuthMethod), "consumer") {
+		return "consumer"
+	}
+	if cand.Unified && strings.TrimSpace(cand.AuthMethod) == "" {
+		return "consumer"
+	}
+	return ""
 }
 
 func isAuthOrRateLimit(err error) bool {
@@ -234,32 +307,32 @@ func (p *Provider) userAgent(acct usageprovider.Account) string {
 	return "antigravity/cli/" + version
 }
 
-func (p *Provider) loadCodeAssist(ctx context.Context, token, userAgent string) (codeAssistInfo, error) {
+func (p *Provider) loadCodeAssist(ctx context.Context, token, userAgent, track string) (codeAssistInfo, error) {
 	body := []byte(`{"metadata":{"ideType":"ANTIGRAVITY"}}`)
 	var info codeAssistInfo
-	err := p.callCloudCode(ctx, token, userAgent, "loadCodeAssist", body, &info)
+	err := p.callCloudCode(ctx, token, userAgent, track, "loadCodeAssist", body, &info)
 	return info, err
 }
 
-func (p *Provider) retrieveUserQuotaSummary(ctx context.Context, token, projectID, userAgent string) (quotaSummaryResponse, error) {
+func (p *Provider) retrieveUserQuotaSummary(ctx context.Context, token, projectID, userAgent, track string) (quotaSummaryResponse, error) {
 	body, err := json.Marshal(map[string]string{"project": projectID})
 	if err != nil {
 		return quotaSummaryResponse{}, fmt.Errorf("antigravity marshal retrieveUserQuotaSummary request: %w", err)
 	}
 	var summary quotaSummaryResponse
-	err = p.callCloudCode(ctx, token, userAgent, "retrieveUserQuotaSummary", body, &summary)
+	err = p.callCloudCode(ctx, token, userAgent, track, "retrieveUserQuotaSummary", body, &summary)
 	return summary, err
 }
 
-func (p *Provider) fetchAvailableModels(ctx context.Context, token, userAgent string) (fetchModelsResponse, error) {
+func (p *Provider) fetchAvailableModels(ctx context.Context, token, userAgent, track string) (fetchModelsResponse, error) {
 	var payload fetchModelsResponse
-	err := p.callCloudCode(ctx, token, userAgent, "fetchAvailableModels", []byte(`{}`), &payload)
+	err := p.callCloudCode(ctx, token, userAgent, track, "fetchAvailableModels", []byte(`{}`), &payload)
 	return payload, err
 }
 
 // callCloudCode POSTs to a v1internal Cloud Code method against each known
 // base URL in turn, decoding the first successful JSON response into out.
-func (p *Provider) callCloudCode(ctx context.Context, token, userAgent, method string, body []byte, out any) error {
+func (p *Provider) callCloudCode(ctx context.Context, token, userAgent, track, method string, body []byte, out any) error {
 	for _, baseURL := range p.baseURLs() {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/v1internal:"+method, bytes.NewReader(body))
 		if err != nil {
@@ -269,6 +342,9 @@ func (p *Provider) callCloudCode(ctx context.Context, token, userAgent, method s
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("User-Agent", userAgent)
+		if track != "" {
+			req.Header.Set("X-Aicode-Account-Track", track)
+		}
 
 		resp, err := p.httpClient().Do(req)
 		if err != nil {

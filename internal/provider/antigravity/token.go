@@ -10,23 +10,26 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
+	usageprovider "github.com/durandom/token-burn/internal/provider"
 	_ "modernc.org/sqlite"
 )
 
 const (
-	oauthTokenKey      = "antigravityUnifiedStateSync.oauthToken"
-	oauthTokenSentinel = "oauthTokenInfoSentinelKey"
-	keychainService    = "gemini"
-	keychainAccount    = "antigravity"
-	cacheFileName      = "antigravity-auth.json"
+	oauthTokenKey          = "antigravityUnifiedStateSync.oauthToken"
+	oauthTokenSentinel     = "oauthTokenInfoSentinelKey"
+	keychainService        = "gemini"
+	keychainUnifiedAccount = "antigravity-unified"
+	keychainAccount        = "antigravity"
+	cacheFileName          = "antigravity-auth.json"
 )
 
 type keychainReader func() (string, error)
 
-func (p *Provider) tokenCandidates() ([]tokenCandidate, error) {
+func (p *Provider) tokenCandidates(observedAt time.Time) ([]tokenCandidate, error) {
 	var candidates []tokenCandidate
 	for _, path := range p.stateDBCandidates() {
 		token, err := readTokenFromStateDB(path)
@@ -49,21 +52,32 @@ func (p *Provider) tokenCandidates() ([]tokenCandidate, error) {
 	} else {
 		return nil, err
 	}
-	if secret, err := p.keychainSecret(); err == nil && strings.TrimSpace(secret) != "" {
-		if token := tokenFromKeychainSecret(secret); token.AccessToken != "" || token.RefreshToken != "" {
-			token.Source = "keychain"
-			candidates = append(candidates, token)
+	keychainTokens, keychainLocked, err := p.keychainCandidates()
+	if err != nil {
+		return nil, err
+	}
+	candidates = append(candidates, keychainTokens...)
+
+	if cached, err := p.cachedAccessToken(); err == nil && cached.AccessToken != "" {
+		// Cached tokens have no refresh token; keep only unexpired entries so
+		// an orphan expired cache file does not shadow missing vendor auth.
+		if cached.ExpirySeconds == 0 || cached.ExpirySeconds > observedAt.Unix() {
+			cached.Source = "token_burn_cache"
+			candidates = append(candidates, cached)
 		}
 	} else if err != nil {
 		return nil, err
 	}
-	if cached, err := p.cachedAccessToken(); err == nil && cached.AccessToken != "" {
-		cached.Source = "token_burn_cache"
-		candidates = append(candidates, cached)
-	} else if err != nil {
-		return nil, err
+	deduped := dedupeTokens(candidates)
+	if len(deduped) == 0 && keychainLocked {
+		return nil, &usageprovider.Error{
+			Code:     usageprovider.ErrAuthMissing,
+			Provider: id,
+			Err:      errors.New("antigravity macOS Keychain is locked or inaccessible in this session (e.g. SSH); check the LaunchAgent GUI daemon"),
+		}
 	}
-	return dedupeTokens(candidates), nil
+	sortCandidates(deduped, observedAt.Unix())
+	return deduped, nil
 }
 
 func (p *Provider) stateDBCandidates() []string {
@@ -173,6 +187,8 @@ func (p *Provider) cliTokenCandidate() (tokenCandidate, error) {
 	token := tokenCandidate{
 		AccessToken:  strings.TrimSpace(file.Token.AccessToken),
 		RefreshToken: strings.TrimSpace(file.Token.RefreshToken),
+		AuthMethod:   strings.TrimSpace(file.AuthMethod),
+		Unified:      file.Unified,
 	}
 	if expiry, err := time.Parse(time.RFC3339, strings.TrimSpace(file.Token.Expiry)); err == nil {
 		token.ExpirySeconds = expiry.Unix()
@@ -210,6 +226,8 @@ func (p *Provider) cachedAccessToken() (tokenCandidate, error) {
 	return tokenCandidate{
 		AccessToken:   strings.TrimSpace(cached.AccessToken),
 		ExpirySeconds: cached.ExpirySeconds,
+		AuthMethod:    strings.TrimSpace(cached.AuthMethod),
+		Unified:       cached.Unified,
 	}, nil
 }
 
@@ -221,7 +239,12 @@ func (p *Provider) cacheAccessToken(token tokenCandidate) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return
 	}
-	data, err := json.Marshal(cachedToken{AccessToken: token.AccessToken, ExpirySeconds: token.ExpirySeconds})
+	data, err := json.Marshal(cachedToken{
+		AccessToken:   token.AccessToken,
+		ExpirySeconds: token.ExpirySeconds,
+		AuthMethod:    token.AuthMethod,
+		Unified:       token.Unified,
+	})
 	if err != nil {
 		return
 	}
@@ -335,6 +358,8 @@ func tokenFromKeychainSecret(secret string) tokenCandidate {
 		cand := tokenCandidate{
 			AccessToken:  findTokenValue(parsed, isAccessTokenKey),
 			RefreshToken: findTokenValue(parsed, isRefreshTokenKey),
+			AuthMethod:   findTokenValue(parsed, isAuthMethodKey),
+			Unified:      findBoolValue(parsed, "unified"),
 		}
 		if rawExpiry := findTokenValue(parsed, isExpiryKey); rawExpiry != "" {
 			if expiry, err := time.Parse(time.RFC3339, rawExpiry); err == nil {
@@ -390,26 +415,115 @@ func isExpiryKey(key string) bool {
 	return normalized == "expiry" || normalized == "expiresat"
 }
 
-func (p *Provider) keychainSecret() (string, error) {
+func isAuthMethodKey(key string) bool {
+	normalized := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(key))
+	return normalized == "authmethod"
+}
+
+func findBoolValue(value any, targetKey string) bool {
+	m, ok := value.(map[string]any)
+	if !ok {
+		return false
+	}
+	b, _ := m[targetKey].(bool)
+	return b
+}
+
+func (p *Provider) keychainCandidates() ([]tokenCandidate, bool, error) {
+	if p.KeychainAccountSecret != nil {
+		var out []tokenCandidate
+		for _, spec := range []struct {
+			account string
+			source  string
+			unified bool
+		}{
+			{account: keychainUnifiedAccount, source: "keychain_unified", unified: true},
+			{account: keychainAccount, source: "keychain", unified: false},
+		} {
+			secret, err := p.KeychainAccountSecret(spec.account)
+			if err != nil {
+				return nil, false, err
+			}
+			if strings.TrimSpace(secret) == "" {
+				continue
+			}
+			token := tokenFromKeychainSecret(secret)
+			if token.AccessToken == "" && token.RefreshToken == "" {
+				continue
+			}
+			token.Source = spec.source
+			if spec.unified {
+				token.Unified = true
+			}
+			out = append(out, token)
+		}
+		return out, false, nil
+	}
 	if p.KeychainSecret != nil {
-		return p.KeychainSecret()
+		secret, err := p.KeychainSecret()
+		if err != nil {
+			return nil, false, err
+		}
+		if strings.TrimSpace(secret) == "" {
+			return nil, false, nil
+		}
+		token := tokenFromKeychainSecret(secret)
+		if token.AccessToken == "" && token.RefreshToken == "" {
+			return nil, false, nil
+		}
+		token.Source = "keychain"
+		return []tokenCandidate{token}, false, nil
 	}
 	if runtime.GOOS != "darwin" {
-		return "", nil
+		return nil, false, nil
 	}
-	out, err := exec.Command("security", "find-generic-password", "-w", "-s", keychainService, "-a", keychainAccount).Output()
+
+	var out []tokenCandidate
+	var sawLocked bool
+	for _, spec := range []struct {
+		account string
+		source  string
+		unified bool
+	}{
+		{account: keychainUnifiedAccount, source: "keychain_unified", unified: true},
+		{account: keychainAccount, source: "keychain", unified: false},
+	} {
+		secret, locked := readDarwinKeychainSecret(keychainService, spec.account)
+		if locked {
+			sawLocked = true
+			continue
+		}
+		if secret == "" {
+			continue
+		}
+		token := tokenFromKeychainSecret(secret)
+		if token.AccessToken == "" && token.RefreshToken == "" {
+			continue
+		}
+		token.Source = spec.source
+		if spec.unified {
+			token.Unified = true
+		}
+		out = append(out, token)
+	}
+	return out, sawLocked, nil
+}
+
+func readDarwinKeychainSecret(service, account string) (secret string, locked bool) {
+	out, err := exec.Command("security", "find-generic-password", "-w", "-s", service, "-a", account).Output()
 	if err != nil {
 		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 44 {
-			return "", nil
+		// Exit code 36 is errSecInteractionNotAllowed (e.g. locked keychain in SSH session).
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 36 {
+			return "", true
 		}
-		return "", nil
+		return "", false
 	}
-	return strings.TrimSpace(string(out)), nil
+	return strings.TrimSpace(string(out)), false
 }
 
 func dedupeTokens(in []tokenCandidate) []tokenCandidate {
-	seen := map[string]bool{}
+	indexByKey := map[string]int{}
 	var out []tokenCandidate
 	for _, token := range in {
 		token.AccessToken = strings.TrimSpace(token.AccessToken)
@@ -421,13 +535,64 @@ func dedupeTokens(in []tokenCandidate) []tokenCandidate {
 			}
 			key = "refresh:" + token.RefreshToken
 		}
-		if seen[key] {
+		if idx, ok := indexByKey[key]; ok {
+			if out[idx].RefreshToken == "" && token.RefreshToken != "" {
+				out[idx].RefreshToken = token.RefreshToken
+			}
+			if token.ExpirySeconds > out[idx].ExpirySeconds {
+				out[idx].ExpirySeconds = token.ExpirySeconds
+			}
+			if out[idx].AuthMethod == "" && token.AuthMethod != "" {
+				out[idx].AuthMethod = token.AuthMethod
+			}
+			if token.Unified {
+				out[idx].Unified = true
+			}
 			continue
 		}
-		seen[key] = true
+		indexByKey[key] = len(out)
 		out = append(out, token)
 	}
 	return out
+}
+
+func sortCandidates(candidates []tokenCandidate, nowUnix int64) {
+	tier := func(c tokenCandidate) int {
+		isCache := c.Source == "token_burn_cache"
+		switch {
+		case !isCache && c.AccessToken != "" && c.ExpirySeconds > nowUnix:
+			return 0 // live vendor token
+		case !isCache && c.AccessToken != "" && c.ExpirySeconds == 0:
+			return 1 // vendor token without expiry metadata
+		case isCache && c.AccessToken != "" && c.ExpirySeconds > nowUnix:
+			return 2 // unexpired token-burn OAuth refresh cache
+		case c.RefreshToken != "":
+			return 3 // expired vendor token with refresh token
+		default:
+			return 4 // expired vendor token without refresh token
+		}
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		ta, tb := tier(a), tier(b)
+		if ta != tb {
+			return ta < tb
+		}
+		switch ta {
+		case 0, 2:
+			if a.ExpirySeconds != b.ExpirySeconds {
+				return a.ExpirySeconds > b.ExpirySeconds
+			}
+			return a.Unified && !b.Unified
+		case 1:
+			return a.Unified && !b.Unified
+		default:
+			if a.Unified != b.Unified {
+				return a.Unified
+			}
+			return a.ExpirySeconds > b.ExpirySeconds
+		}
+	})
 }
 
 func expiryFromNow(now time.Time, expiresIn int64) int64 {

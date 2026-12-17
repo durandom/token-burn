@@ -440,6 +440,125 @@ func TestFetchUsesAccountAntigravityCLIVersionOverride(t *testing.T) {
 	}
 }
 
+func TestFetchPrefersUnifiedKeychainAndUsesUnifiedOAuthClient(t *testing.T) {
+	now := time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC)
+	cachePath := filepath.Join(t.TempDir(), "antigravity-auth.json")
+	// Write an expired orphan cache file to ensure it is dropped rather than
+	// causing a spurious auth_expired or shadowing vendor refresh.
+	if err := os.WriteFile(cachePath, []byte(`{"access_token":"stale-cache","expiry_seconds":1797431473}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var refreshedClientID string
+	var refreshedToken string
+	var refreshCalls int
+	oauthServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshCalls++
+		if err := r.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		refreshedClientID = r.Form.Get("client_id")
+		refreshedToken = r.Form.Get("refresh_token")
+		if refreshedClientID != "unified-client-id" {
+			http.Error(w, `{"error":"unauthorized_client"}`, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"fresh-unified-access","expires_in":3600}`))
+	}))
+	defer oauthServer.Close()
+
+	var gotBearer string
+	var gotTrack string
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBearer = r.Header.Get("Authorization")
+		gotTrack = r.Header.Get("X-Aicode-Account-Track")
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1internal:loadCodeAssist" {
+			if gotTrack != "consumer" {
+				// Unified tokens without X-Aicode-Account-Track: consumer return no project.
+				_, _ = w.Write([]byte(`{"ineligibleTiers":[{"reasonCode":"GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"cloudaicompanionProject":"aicode-consumers","paidTier":{"name":"Google AI Ultra"}}`))
+			return
+		}
+		if r.URL.Path == "/v1internal:retrieveUserQuotaSummary" && gotTrack == "consumer" {
+			_, _ = w.Write([]byte(`{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.6}]}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"models":{}}`))
+	}))
+	defer apiServer.Close()
+
+	provider := &Provider{
+		BaseURLs:             []string{apiServer.URL},
+		OAuthURL:             oauthServer.URL,
+		OAuthClientID:        "legacy-client-id",
+		OAuthSecret:          "legacy-secret",
+		UnifiedOAuthClientID: "unified-client-id",
+		UnifiedOAuthSecret:   "unified-secret",
+		StateDBPaths:         []string{filepath.Join(t.TempDir(), "missing.vscdb")},
+		CLITokenPath:         filepath.Join(t.TempDir(), "missing-cli-token"),
+		TokenCachePath:       cachePath,
+		Now:                  func() time.Time { return now },
+		KeychainAccountSecret: func(account string) (string, error) {
+			switch account {
+			case "antigravity-unified":
+				return `{"token":{"access_token":"expired-unified","refresh_token":"unified-rt","expiry":"2026-12-17T07:00:00Z"},"unified":true}`, nil
+			case "antigravity":
+				return `{"token":{"access_token":"expired-legacy","refresh_token":"legacy-rt","expiry":"2026-12-16T15:00:00Z"}}`, nil
+			default:
+				return "", nil
+			}
+		},
+	}
+
+	snap, err := provider.Fetch(context.Background(), usageprovider.Account{ID: "antigravity-default"})
+	if err != nil {
+		t.Fatalf("Fetch() error = %v", err)
+	}
+	if refreshedClientID != "unified-client-id" || refreshedToken != "unified-rt" {
+		t.Fatalf("refresh used client=%q token=%q, want unified-client-id / unified-rt", refreshedClientID, refreshedToken)
+	}
+	if gotBearer != "Bearer fresh-unified-access" {
+		t.Fatalf("Authorization = %q, want Bearer fresh-unified-access", gotBearer)
+	}
+	if got := windowsByName(snap.Windows)["gemini"].UsedPercent; math.Abs(got-40) > 0.0001 {
+		t.Fatalf("gemini used = %v, want 40", got)
+	}
+
+	// Next poll within the 1h cache TTL must reuse the cached access token
+	// instead of calling the OAuth token endpoint again.
+	if _, err := provider.Fetch(context.Background(), usageprovider.Account{ID: "antigravity-default"}); err != nil {
+		t.Fatalf("second Fetch() error = %v", err)
+	}
+	if refreshCalls != 1 {
+		t.Fatalf("refreshCalls = %d, want 1 (cached access token should be reused)", refreshCalls)
+	}
+}
+
+func TestFetchDropsExpiredCacheWhenVendorCredentialsMissing(t *testing.T) {
+	now := time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC)
+	cachePath := filepath.Join(t.TempDir(), "antigravity-auth.json")
+	if err := os.WriteFile(cachePath, []byte(`{"access_token":"stale-cache","expiry_seconds":1797431473}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := (&Provider{
+		BaseURLs:       []string{"http://127.0.0.1"},
+		StateDBPaths:   []string{filepath.Join(t.TempDir(), "missing.vscdb")},
+		CLITokenPath:   filepath.Join(t.TempDir(), "missing-cli-token"),
+		TokenCachePath: cachePath,
+		KeychainSecret: func() (string, error) { return "", nil },
+		Now:            func() time.Time { return now },
+	}).Fetch(context.Background(), usageprovider.Account{})
+
+	var perr *usageprovider.Error
+	if !errors.As(err, &perr) || perr.Code != usageprovider.ErrAuthMissing {
+		t.Fatalf("error = %#v, want auth_missing when only an expired cache file exists", err)
+	}
+}
+
 func writeStateDB(t *testing.T, value string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "state.vscdb")
@@ -514,5 +633,13 @@ func windowsByName(windows []usageprovider.Window) map[string]usageprovider.Wind
 }
 
 func TestMain(m *testing.M) {
-	os.Exit(m.Run())
+	tmp, err := os.MkdirTemp("", "token-burn-antigravity-test-cache-*")
+	if err == nil {
+		_ = os.Setenv("XDG_CACHE_HOME", tmp)
+	}
+	code := m.Run()
+	if tmp != "" {
+		_ = os.RemoveAll(tmp)
+	}
+	os.Exit(code)
 }
